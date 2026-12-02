@@ -101,12 +101,25 @@ def dcx_universe():
 
 DCX_DEBUG = {}
 
+def agg5(c1):
+    """Aggregate sorted 1m candles into 5m candles; drop the still-forming last one."""
+    b = {}
+    for x in c1:
+        k = x["t"] // 300 * 300
+        if k not in b:
+            b[k] = dict(t=k, o=x["o"], h=x["h"], l=x["l"], c=x["c"], v=x["v"], oi=0.0)
+        else:
+            y = b[k]; y["h"] = max(y["h"], x["h"]); y["l"] = min(y["l"], x["l"])
+            y["c"] = x["c"]; y["v"] += x["v"]
+    out = [b[k] for k in sorted(b)]
+    return out[1:-1] if len(out) > 2 else []     # drop partial first and forming last
+
 def dcx_candles(pair):
     r = None
     for i in range(2):
         try:
             r = S.get(f"{DCXP}/market_data/candles",
-                      params={"pair": pair, "interval": INTERVAL, "limit": BARS}, timeout=15)
+                      params={"pair": pair, "interval": "1m", "limit": 1000}, timeout=15)
         except Exception as e:
             DCX_DEBUG.setdefault("err", type(e).__name__); return []
         if r.status_code != 429: break
@@ -123,8 +136,7 @@ def dcx_candles(pair):
                           c=float(x["close"]), v=float(x["volume"]), oi=0.0))
         except Exception:
             DCX_DEBUG.setdefault("parse", f"{pair} sample {str(x)[:90]!r}"); return []
-    c.sort(key=lambda x: x["t"])
-    c = c[:-1]
+    c = agg5(sorted(c, key=lambda x: x["t"]))
     if len(c) < 120: DCX_DEBUG.setdefault("short", f"{pair} only {len(c)} bars")
     return c
 
