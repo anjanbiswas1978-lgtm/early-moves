@@ -99,13 +99,34 @@ def dcx_universe():
     out.sort(key=lambda x: x["turnover"], reverse=True)
     return out[:TOP_N_COINDCX]
 
+DCX_DEBUG = {}
+
 def dcx_candles(pair):
-    j = get(f"{DCXP}/market_data/candles", params={"pair": pair, "interval": INTERVAL, "limit": BARS})
-    if not isinstance(j, list): return []
-    c = [dict(t=int(x["time"]) // 1000, o=float(x["open"]), h=float(x["high"]), l=float(x["low"]),
-              c=float(x["close"]), v=float(x["volume"])) for x in j]
+    r = None
+    for i in range(2):
+        try:
+            r = S.get(f"{DCXP}/market_data/candles",
+                      params={"pair": pair, "interval": INTERVAL, "limit": BARS}, timeout=15)
+        except Exception as e:
+            DCX_DEBUG.setdefault("err", type(e).__name__); return []
+        if r.status_code != 429: break
+        time.sleep(2)
+    try: j = r.json()
+    except Exception: j = None
+    if r.status_code != 200 or not isinstance(j, list):
+        DCX_DEBUG.setdefault("err", f"HTTP {r.status_code} {r.text[:90]!r} for {pair}"); return []
+    c = []
+    for x in j:
+        try:
+            t = int(x["time"]); t = t // 1000 if t > 10**12 else t
+            c.append(dict(t=t, o=float(x["open"]), h=float(x["high"]), l=float(x["low"]),
+                          c=float(x["close"]), v=float(x["volume"]), oi=0.0))
+        except Exception:
+            DCX_DEBUG.setdefault("parse", f"{pair} sample {str(x)[:90]!r}"); return []
     c.sort(key=lambda x: x["t"])
-    return c[:-1]
+    c = c[:-1]
+    if len(c) < 120: DCX_DEBUG.setdefault("short", f"{pair} only {len(c)} bars")
+    return c
 
 # ---------- the 7 clues (each returns -2..+2, or None if n/a) ----------
 def sgn(x): return 1 if x > 0 else -1 if x < 0 else 0
@@ -227,6 +248,8 @@ def run_once():
     nd = sum(1 for r in res if r["src"] == "DELTA"); nc = sum(1 for r in res if r["src"] == "DCX")
     lines = [f"Early moves {time.strftime('%d-%b %H:%M UTC', time.gmtime())}  (BTC 1h {btc_ret:+.2f}%)\n"
              f"Scanned: Delta {nd}/{len(du)} | CoinDCX {nc}/{len(cu)}"]
+    if nc == 0 and DCX_DEBUG:
+        lines.append("CoinDCX debug: " + " ; ".join(f"{k}={v}" for k, v in DCX_DEBUG.items()))
     for r in hits[:15]:
         k = " ".join(f"{n}{'' if v is None else f'{v:+d}'}" for n, v in r["clues"].items())
         lines.append(f"{r['side']:<10} {r['score']:>2} ({r['up']}↑ {r['dn']}↓) {r['src']}:{r['sym']} @ {r['price']:g}\n   {k}")
