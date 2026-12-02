@@ -176,7 +176,7 @@ def score(clues):
     return s, up, dn, side
 
 # ---------- scan ----------
-def scan_one(src, item, btc_ret, state):
+def _scan_one(src, item, btc_ret, state):
     c = (delta_candles if src == "DELTA" else dcx_candles)(item["sym"])
     if len(c) < 120: return None
     clues = dict(vol=clue_vol(c), coil=clue_coil(c), flow=clue_flow(c), rs=clue_rs(c, btc_ret),
@@ -186,12 +186,27 @@ def scan_one(src, item, btc_ret, state):
     s, up, dn, side = score(clues)
     return dict(src=src, sym=item["sym"], price=c[-1]["c"], score=s, up=up, dn=dn, side=side, clues=clues)
 
+def scan_one(src, item, btc_ret, state):
+    try:
+        return _scan_one(src, item, btc_ret, state)
+    except Exception as e:
+        print("skip", item.get("sym"), type(e).__name__)
+        return None
+
 def telegram(msg):
     tok, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not tok or not chat:
         print(msg); return
-    S.post(f"https://api.telegram.org/bot{tok}/sendMessage",
-           data={"chat_id": chat, "text": msg[:4000]}, timeout=15)
+    for i in range(4):
+        try:
+            r = S.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                       data={"chat_id": chat, "text": msg[:4000]}, timeout=20)
+            if r.status_code == 200: return
+            print("telegram status", r.status_code, r.text[:200])
+        except Exception as e:
+            print("telegram error:", type(e).__name__)
+        time.sleep(3 * (i + 1))
+    print("telegram failed; printing instead:\n" + msg)
 
 def run_once():
     state = {}
@@ -200,7 +215,8 @@ def run_once():
         except Exception: pass
     du, cu = delta_universe(), dcx_universe()
     print(f"universe: delta={len(du)} coindcx={len(cu)}")
-    bc = delta_candles("BTCUSD")
+    try: bc = delta_candles("BTCUSD")
+    except Exception: bc = []
     btc_ret = ret(bc) if len(bc) > 20 else 0.0
     jobs = [("DELTA", i) for i in du] + [("DCX", i) for i in cu]
     with ThreadPoolExecutor(WORKERS) as ex:
