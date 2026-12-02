@@ -19,6 +19,9 @@ EARLY_MIN     = 10      # score >= this -> EARLY UP / EARLY DOWN
 SIDE_MIN      = 8       # score >= this -> UP / DOWN
 ALERT_MIN     = 8       # only alert at or above this
 SCAN_EVERY_MIN = 5
+MIN_TURNOVER_USD = 300_000   # skip thin markets (24h turnover in USD)
+EXCLUDE = {"PAXG","XAUT","SLVON","TQQQ","NVDA","TSLA","AAPL","MSTR","SPY","QQQ",
+           "USDC","FDUSD","TUSD","DAI","USDT"}   # tokenized stocks/gold + stablecoins
 WORKERS       = 4       # keep low to respect rate limits
 STATE_FILE    = "state.json"
 DELTA = "https://api.india.delta.exchange"
@@ -41,6 +44,17 @@ def get(url, **kw):
             time.sleep(0.7 * (i + 1))
     return None
 
+def base_coin(sym):
+    s = sym.upper().split("-")[-1].split("_")[0]
+    for q in ("BUSD", "USDT", "USD"):
+        if s.endswith(q) and len(s) > len(q): return s[:-len(q)]
+    return s
+
+def keep(sym, turnover):
+    if turnover < MIN_TURNOVER_USD: return False
+    if sym.upper().endswith("BUSD"): return False       # tokenized stocks on Delta
+    return base_coin(sym) not in EXCLUDE
+
 # ---------- data: Delta India ----------
 def delta_universe():
     j = get(f"{DELTA}/v2/tickers", params={"contract_types": "perpetual_futures"})
@@ -52,6 +66,7 @@ def delta_universe():
                             oi=float(t.get("oi") or 0), price=float(t.get("close") or t.get("mark_price") or 0)))
         except Exception:
             pass
+    out = [x for x in out if keep(x["sym"], x["turnover"])]
     out.sort(key=lambda x: x["turnover"], reverse=True)
     return out[:TOP_N_DELTA]
 
@@ -80,6 +95,7 @@ def dcx_universe():
         name, pair = m.get("coindcx_name"), m.get("pair")
         if pair and name in vol:
             out.append(dict(sym=pair, turnover=vol[name], oi=0.0))
+    out = [x for x in out if keep(x["sym"], x["turnover"])]
     out.sort(key=lambda x: x["turnover"], reverse=True)
     return out[:TOP_N_COINDCX]
 
@@ -192,7 +208,9 @@ def run_once():
     json.dump({"oi": {i["sym"]: i["oi"] for i in du}, "t": time.time()}, open(STATE_FILE, "w"))
     res.sort(key=lambda r: r["score"], reverse=True)
     hits = [r for r in res if r["score"] >= ALERT_MIN]
-    lines = [f"Early moves {time.strftime('%d-%b %H:%M UTC', time.gmtime())}  (BTC 1h {btc_ret:+.2f}%)"]
+    nd = sum(1 for r in res if r["src"] == "DELTA"); nc = sum(1 for r in res if r["src"] == "DCX")
+    lines = [f"Early moves {time.strftime('%d-%b %H:%M UTC', time.gmtime())}  (BTC 1h {btc_ret:+.2f}%)\n"
+             f"Scanned: Delta {nd}/{len(du)} | CoinDCX {nc}/{len(cu)}"]
     for r in hits[:15]:
         k = " ".join(f"{n}{'' if v is None else f'{v:+d}'}" for n, v in r["clues"].items())
         lines.append(f"{r['side']:<10} {r['score']:>2} ({r['up']}↑ {r['dn']}↓) {r['src']}:{r['sym']} @ {r['price']:g}\n   {k}")
