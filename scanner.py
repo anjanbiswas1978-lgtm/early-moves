@@ -19,6 +19,9 @@ EARLY_MIN     = 10      # score >= this -> EARLY UP / EARLY DOWN
 SIDE_MIN      = 8       # score >= this -> UP / DOWN
 ALERT_MIN     = 8       # only alert at or above this
 SCAN_EVERY_MIN = 5
+REPEAT_MIN = 60          # re-alert the same coin after this many minutes
+SCORE_JUMP = 2           # ...or sooner if its score moves by this much (or the side flips)
+HEARTBEAT_HOURS = 6      # "scanner alive" message if nothing else was sent for this long
 MIN_TURNOVER_USD = 300_000   # skip thin markets (24h turnover in USD)
 EXCLUDE = {"PAXG","XAUT","SLVON","TQQQ","NVDA","TSLA","AAPL","MSTR","SPY","QQQ",
            "USDC","FDUSD","TUSD","DAI","USDT"}   # tokenized stocks/gold + stablecoins
@@ -241,6 +244,27 @@ def telegram(msg):
         time.sleep(3 * (i + 1))
     print("telegram failed; printing instead:\n" + msg)
 
+def decide_alerts(hits, old, now):
+    """Return (to_alert, new_alert_state). to_alert: list of (hit, tag)."""
+    to_alert, new = [], {}
+    for r in hits:
+        k = f"{r['src']}:{r['sym']}"
+        p = old.get(k)
+        if p is None:
+            tag = "NEW"
+        elif p["side"] != r["side"]:
+            tag = f"FLIP from {p['side']}"
+        elif abs(r["score"] - p["score"]) >= SCORE_JUMP:
+            tag = f"was {p['score']}"
+        elif now - p["t"] >= REPEAT_MIN * 60:
+            tag = "STILL ON"
+        else:
+            new[k] = p                       # quiet repeat: keep last alerted record
+            continue
+        to_alert.append((r, tag))
+        new[k] = dict(score=r["score"], side=r["side"], t=now)
+    return to_alert, new
+
 def run_once():
     state = {}
     if os.path.exists(STATE_FILE):
@@ -254,18 +278,29 @@ def run_once():
     jobs = [("DELTA", i) for i in du] + [("DCX", i) for i in cu]
     with ThreadPoolExecutor(WORKERS) as ex:
         res = [r for r in ex.map(lambda a: scan_one(a[0], a[1], btc_ret, state.get("oi", {})), jobs) if r]
-    json.dump({"oi": {i["sym"]: i["oi"] for i in du}, "t": time.time()}, open(STATE_FILE, "w"))
+    now = time.time()
     res.sort(key=lambda r: r["score"], reverse=True)
     hits = [r for r in res if r["score"] >= ALERT_MIN]
+    to_alert, new_alerts = decide_alerts(hits, state.get("alerts", {}), now)
     nd = sum(1 for r in res if r["src"] == "DELTA"); nc = sum(1 for r in res if r["src"] == "DCX")
-    lines = [f"Early moves {time.strftime('%d-%b %H:%M UTC', time.gmtime())}  (BTC 1h {btc_ret:+.2f}%)\n"
-             f"Scanned: Delta {nd}/{len(du)} | CoinDCX {nc}/{len(cu)}"]
+    head = (f"Early moves {time.strftime('%d-%b %H:%M UTC', time.gmtime())}  (BTC 1h {btc_ret:+.2f}%)\n"
+            f"Scanned: Delta {nd}/{len(du)} | CoinDCX {nc}/{len(cu)}")
     if nc == 0 and DCX_DEBUG:
-        lines.append("CoinDCX debug: " + " ; ".join(f"{k}={v}" for k, v in DCX_DEBUG.items()))
-    for r in hits[:15]:
-        k = " ".join(f"{n}{'' if v is None else f'{v:+d}'}" for n, v in r["clues"].items())
-        lines.append(f"{r['side']:<10} {r['score']:>2} ({r['up']}↑ {r['dn']}↓) {r['src']}:{r['sym']} @ {r['price']:g}\n   {k}")
-    telegram("\n".join(lines) if hits else lines[0] + "\nNo signals at threshold.")
+        head += "\nCoinDCX debug: " + " ; ".join(f"{k}={v}" for k, v in DCX_DEBUG.items())
+    last_msg = state.get("last_msg", 0)
+    msg = None
+    if to_alert:
+        lines = [head]
+        for r, tag in to_alert[:15]:
+            k = " ".join(f"{n}{'' if v is None else f'{v:+d}'}" for n, v in r["clues"].items())
+            lines.append(f"{r['side']:<10} {r['score']:>2} ({r['up']}↑ {r['dn']}↓) {r['src']}:{r['sym']} @ {r['price']:g}  [{tag}]\n   {k}")
+        msg = "\n".join(lines)
+    elif now - last_msg >= HEARTBEAT_HOURS * 3600:
+        msg = head + f"\nAlive: no new signals ({len(hits)} ongoing)."
+    if msg:
+        telegram(msg); last_msg = now
+    json.dump({"oi": {i["sym"]: i["oi"] for i in du}, "t": now,
+               "alerts": new_alerts, "last_msg": last_msg}, open(STATE_FILE, "w"))
 
 if __name__ == "__main__":
     if "--loop" in sys.argv:
