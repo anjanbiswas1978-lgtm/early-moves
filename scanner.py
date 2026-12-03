@@ -212,6 +212,43 @@ def score(clues):
     return s, up, dn, side
 
 # ---------- scan ----------
+def direction(side):
+    return "UP" if "UP" in side else "DOWN"
+
+def levels(c, d):
+    """Mechanical entry/stop/targets from the last hour's swing and ATR (an estimate, not advice)."""
+    last = c[-1]["c"]
+    trs = [max(x["h"] - x["l"], abs(x["h"] - c[i - 1]["c"]), abs(x["l"] - c[i - 1]["c"]))
+           for i, x in enumerate(c) if i > 0][-14:]
+    atr = st.mean(trs)
+    recent = c[-12:]
+    if d == "DOWN":
+        sl = max(max(x["h"] for x in recent) + 0.25 * atr, last + atr)
+        risk = sl - last; t1, t2 = last - risk, last - 2 * risk
+    else:
+        sl = min(min(x["l"] for x in recent) - 0.25 * atr, last - atr)
+        risk = last - sl; t1, t2 = last + risk, last + 2 * risk
+    return dict(entry=last, sl=sl, t1=t1 if t1 > 0 else None, t2=t2 if t2 > 0 else None,
+                risk_pct=risk / last * 100)
+
+def fmt(p):
+    return "-" if p is None else f"{p:.5g}"
+
+def merge_hits(hits):
+    """One entry per coin: the highest score is primary; the same coin on the other exchange is listed as 'also'."""
+    groups = {}
+    for r in hits:
+        r["base"] = base_coin(r["sym"])
+        groups.setdefault(r["base"], []).append(r)
+    out = []
+    for base, rs in groups.items():
+        rs.sort(key=lambda r: (r["score"], r["src"] == "DELTA"), reverse=True)
+        p = rs[0]
+        p["also"] = [(x["src"], x["sym"], x["score"], x["side"]) for x in rs[1:]]
+        out.append(p)
+    out.sort(key=lambda r: r["score"], reverse=True)
+    return out
+
 def _scan_one(src, item, btc_ret, state):
     c = (delta_candles if src == "DELTA" else dcx_candles)(item["sym"])
     if len(c) < 120: return None
@@ -220,7 +257,8 @@ def _scan_one(src, item, btc_ret, state):
     if src == "DELTA":
         clues["pos"] = clue_pos(ret(c, 3), item["oi"], state.get(item["sym"]))
     s, up, dn, side = score(clues)
-    return dict(src=src, sym=item["sym"], price=c[-1]["c"], score=s, up=up, dn=dn, side=side, clues=clues)
+    lv = levels(c, "UP" if up >= dn else "DOWN")
+    return dict(src=src, sym=item["sym"], price=c[-1]["c"], score=s, up=up, dn=dn, side=side, clues=clues, lv=lv)
 
 def scan_one(src, item, btc_ret, state):
     try:
@@ -248,12 +286,12 @@ def decide_alerts(hits, old, now):
     """Return (to_alert, new_alert_state). to_alert: list of (hit, tag)."""
     to_alert, new = [], {}
     for r in hits:
-        k = f"{r['src']}:{r['sym']}"
+        k = r["base"]
         p = old.get(k)
         if p is None:
             tag = "NEW"
-        elif p["side"] != r["side"]:
-            tag = f"FLIP from {p['side']}"
+        elif direction(p["side"]) != direction(r["side"]):
+            tag = f"FLIP from {direction(p['side'])}"
         elif abs(r["score"] - p["score"]) >= SCORE_JUMP:
             tag = f"was {p['score']}"
         elif now - p["t"] >= REPEAT_MIN * 60:
@@ -280,7 +318,7 @@ def run_once():
         res = [r for r in ex.map(lambda a: scan_one(a[0], a[1], btc_ret, state.get("oi", {})), jobs) if r]
     now = time.time()
     res.sort(key=lambda r: r["score"], reverse=True)
-    hits = [r for r in res if r["score"] >= ALERT_MIN]
+    hits = merge_hits([r for r in res if r["score"] >= ALERT_MIN])
     to_alert, new_alerts = decide_alerts(hits, state.get("alerts", {}), now)
     nd = sum(1 for r in res if r["src"] == "DELTA"); nc = sum(1 for r in res if r["src"] == "DCX")
     head = (f"Early moves {time.strftime('%d-%b %H:%M UTC', time.gmtime())}  (BTC 1h {btc_ret:+.2f}%)\n"
@@ -291,9 +329,15 @@ def run_once():
     msg = None
     if to_alert:
         lines = [head]
-        for r, tag in to_alert[:15]:
+        for r, tag in to_alert[:10]:
             k = " ".join(f"{n}{'' if v is None else f'{v:+d}'}" for n, v in r["clues"].items())
-            lines.append(f"{r['side']:<10} {r['score']:>2} ({r['up']}↑ {r['dn']}↓) {r['src']}:{r['sym']} @ {r['price']:g}  [{tag}]\n   {k}")
+            lv = r["lv"]
+            lines.append(f"{r['side']:<10} {r['score']:>2} ({r['up']}↑ {r['dn']}↓) {r['src']}:{r['sym']} @ {fmt(r['price'])}  [{tag}]\n   {k}\n"
+                         f"   Entry~{fmt(lv['entry'])} | SL {fmt(lv['sl'])} ({lv['risk_pct']:.1f}%) | T1 {fmt(lv['t1'])} | T2 {fmt(lv['t2'])}")
+            for src, sym, sc, sd in r["also"]:
+                lines.append(f"   also {src}:{sym} {sc} {sd}")
+        if len(to_alert) > 10:
+            lines.append(f"+{len(to_alert) - 10} more")
         msg = "\n".join(lines)
     elif now - last_msg >= HEARTBEAT_HOURS * 3600:
         msg = head + f"\nAlive: no new signals ({len(hits)} ongoing)."
